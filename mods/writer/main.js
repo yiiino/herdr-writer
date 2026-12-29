@@ -5,7 +5,7 @@ import {
   props, theme, settings, spaces, panes, focused, home,
   readTextFile, writeTextFile, nextCommand, checking,
 } from "herdr";
-import { apply } from "./vim.js";
+import { apply, after, before, lines, lineAt } from "./vim.js";
 
 const DEFAULT_NAME = "notes.md";
 const SAVE_AFTER = 1200;
@@ -13,19 +13,40 @@ const SAVE_AFTER = 1200;
 const ESCAPE_WITHIN = 400;
 
 const reason = (error) => String(error?.message ?? error ?? "Unknown error");
+const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+// Nothing below expands `~`, so do it here.
+const expand = (path) => (path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path);
 const leaf = (path) => path.split("/").filter(Boolean).pop() ?? path;
 
 // Where to write when the pane was opened without a file. Writes are local, so a
 // space on another machine falls back to this computer's home.
 function startingPath() {
   const given = props()?.file;
-  if (typeof given === "string" && given.trim()) return given.trim();
+  if (typeof given === "string" && given.trim()) return expand(given.trim());
   const space = spaces().find((s) => s.active);
   if (space?.machine) return `${home()}/${DEFAULT_NAME}`;
   const f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
   const cwd = pane?.cwd || f?.cwd || space?.folder || home();
   return `${String(cwd).replace(/\/+$/, "")}/${DEFAULT_NAME}`;
+}
+
+// Vim steps back one on leaving insert, so the cursor lands on the character
+// just typed rather than past it — but never off the front of the line.
+function stepBack(text, at) {
+  const rows = lines(text);
+  const start = rows[lineAt(rows, at)][0];
+  return at > start ? before(text, at) : at;
+}
+
+// The single character this change added at the cursor, or null if the change
+// was anything else: a deletion, a paste, a replacement, an undo.
+function inserted(before, after, at) {
+  if (typeof before !== "string" || at < 1) return null;
+  if (after.length !== before.length + 1) return null;
+  if (after.slice(0, at - 1) !== before.slice(0, at - 1)) return null;
+  if (after.slice(at) !== before.slice(at - 1)) return null;
+  return after[at - 1];
 }
 
 export default class Writer extends View {
@@ -44,6 +65,11 @@ export default class Writer extends View {
     this.motion = { pending: null, column: null };
     this.typedAt = 0;
     this.settling = false; // true while we edit the buffer ourselves
+    this.at = 0; // where normal mode's cursor sits
+    this.typed = null; // the character the last change inserted, if just one
+    this.pending = false; // a save asked for while one was in flight
+    this.conflict = false; // the file changed underneath us
+    this.wanted = false; // a focus command arrived before the editor existed
     this.keyboard = cx.focus_handle();
     this.load(cx);
     this.listen(cx);
@@ -71,6 +97,8 @@ export default class Writer extends View {
       this.saved = text;
       this.text = text ?? "";
       this.editor = this.compose(this.text);
+      if (this.vim && props()?.mode === "normal") this.enter("normal");
+      else if (this.wanted) this.editor.focus();
       cx.notify();
     });
   }
@@ -92,64 +120,122 @@ export default class Writer extends View {
     return state;
   }
 
-  // Insert mode never sees raw keys — the editor has them — so `jj` is found
-  // in the text itself: two j's typed into one spot within a moment.
-  escaped() {
-    if (!this.vim || this.mode !== "insert" || this.settling) return false;
-    const range = this.editor.selected_range();
-    if (range.start !== range.end || range.start < 2) return false;
-    const typedAt = this.typedAt;
-    this.typedAt = Date.now();
-    if (this.typedAt - typedAt > ESCAPE_WITHIN) return false;
-    const at = range.start;
-    if (this.editor.value().slice(at - 2, at) !== "jj") return false;
+  // Every edit we make ourselves goes through here, so a throw cannot leave
+  // `settling` stuck on and silence every later change.
+  quietly(work) {
     this.settling = true;
-    this.editor.set_selected_range({ start: at - 2, end: at });
-    this.editor.replace("");
-    this.editor.blur();
-    this.settling = false;
+    try { return work(); } finally { this.settling = false; }
+  }
+
+  // Insert mode never sees raw keys — the editor has them — so `jj` is found
+  // by watching what each change did: two single `j`s typed into the same spot
+  // in quick succession. Checking the text alone would fire on a backspace
+  // that happens to leave "jj" behind the cursor, eating the user's own text.
+  escaped(cx) {
+    const text = this.editor.value();
+    const range = this.editor.selected_range();
+    const typed = range.start === range.end ? inserted(this.text, text, range.start) : null;
+    const previous = this.typed;
+    const since = Date.now() - this.typedAt;
+    this.typed = typed;
+    this.typedAt = Date.now();
+    if (!this.vim || this.mode !== "insert") return false;
+    if (typed !== "j" || previous !== "j" || since > ESCAPE_WITHIN) return false;
+
+    const at = range.start;
+    this.quietly(() => this.editor.set_value(text.slice(0, at - 2) + text.slice(at)));
+    this.typed = null;
+    this.sync();
+    this.at = stepBack(this.editor.value(), at - 2);
     this.enter("normal");
+    this.queue(cx);
     return true;
+  }
+
+  // Pull the editor's text into our own copy of the world.
+  sync() {
+    this.text = this.editor?.value() ?? this.text;
+    this.dirty = this.text !== (this.saved ?? "");
   }
 
   enter(mode) {
     this.mode = mode;
     this.motion.pending = null;
     this.motion.column = null;
-    if (mode === "insert") this.editor?.focus();
-    else this.keyboard.focus();
+    // The editor keeps the keyboard in both modes: blurred it draws no caret,
+    // and no selection is painted either. Normal-mode keys reach us by
+    // bubbling out of it, and anything it inserts meanwhile is taken back in
+    // `changed`.
+    this.editor?.focus();
+    if (mode === "normal") {
+      this.at = Math.max(0, Math.min(this.at, this.editor?.value().length ?? 0));
+      this.block();
+    } else if (this.editor) {
+      const at = this.editor.selected_range().start;
+      this.quietly(() => this.editor.set_selected_range({ start: at, end: at }));
+    }
+  }
+
+  // Normal mode's cursor is the selected character — a block, like Vim's —
+  // rather than the thin caret insert mode draws.
+  block() {
+    if (!this.editor || this.mode !== "normal") return;
+    const text = this.editor.value();
+    const at = this.at;
+    const end = at < text.length && text[at] !== "\n" && text[at] !== "\r" ? after(text, at) : at;
+    this.quietly(() => this.editor.set_selected_range({ start: at, end }));
+  }
+
+  leaveInsert(cx) {
+    const text = this.editor.value();
+    this.at = stepBack(text, this.editor.selected_range().start);
+    this.enter("normal");
+    cx.notify();
   }
 
   key(event, cx) {
-    if (!this.vim || this.mode !== "normal" || !this.editor) return;
+    if (!this.vim || !this.editor) return;
     const { key, modifiers } = event;
     if (modifiers?.control || modifiers?.alt || modifiers?.platform || modifiers?.command) return;
-    if (key === "escape") { this.motion.pending = null; cx.notify(); return; }
+    // Escape is the real way out of insert mode; `jj` is a convenience on top.
+    if (key === "escape") {
+      cx.stop_propagation?.();
+      if (this.mode === "insert") this.leaveInsert(cx);
+      else { this.motion.pending = null; this.block(); cx.notify(); }
+      return;
+    }
+    if (this.mode !== "normal") return;
+    // If this runs before the editor sees the key, stopping here keeps the
+    // character out of the text. If it runs after, `revert` takes it back.
+    cx.stop_propagation?.();
     // `shift-i` arrives as key "i" with shift held; Vim means the capital.
     const pressed = key.length === 1 && modifiers?.shift ? key.toUpperCase() : key;
-    this.settling = true;
-    let next = null;
-    try {
-      next = apply(pressed, this.editor, this.motion);
-    } finally {
-      this.settling = false;
-    }
-    this.text = this.editor.value();
-    this.dirty = this.text !== (this.saved ?? "");
+    const next = this.quietly(() => apply(pressed, this.editor, this.motion));
+    this.sync();
+    this.at = this.editor.selected_range().start;
     if (next === "insert") this.enter("insert");
+    else this.block();
     if (this.dirty) this.queue(cx);
     cx.notify();
   }
 
   // Each keystroke starts its own countdown; only the last one still saves.
   changed(cx) {
-    if (this.settling) return;
-    if (this.escaped()) { cx.notify(); return; }
-    this.text = this.editor?.value() ?? this.text;
-    this.dirty = this.text !== (this.saved ?? "");
-    this.error = null;
+    if (this.settling || !this.editor) return;
+    if (this.mode === "normal") { this.revert(); return; }
+    if (this.escaped(cx)) { cx.notify(); return; }
+    this.sync();
+    if (!this.conflict) this.error = null; // A clash is not cleared by typing.
     cx.notify();
     this.queue(cx);
+  }
+
+  // A plain key reached the editor while in normal mode: put the text back and
+  // leave the cursor where the motion left it.
+  revert() {
+    if (!this.editor || this.editor.value() === this.text) return;
+    this.quietly(() => this.editor.set_value(this.text));
+    this.block();
   }
 
   queue(cx) {
@@ -160,26 +246,32 @@ export default class Writer extends View {
     });
   }
 
+  // Writes are serialised: a request arriving mid-write is remembered and the
+  // loop goes round again, so the last text typed always reaches the disk.
   async save(cx) {
-    if (!this.editor || this.saving) return;
-    const text = this.editor.value();
-    if (text === this.saved) {
-      this.dirty = false;
-      cx.notify();
-      return;
-    }
+    if (!this.editor) return;
+    if (this.saving) { this.pending = true; return; }
     this.saving = true;
+    this.pending = false;
     cx.notify();
-    try {
-      await writeTextFile(this.path, text, this.saved);
-      this.saved = text;
-      this.error = null;
-    } catch (error) {
-      this.error = reason(error);
-    }
+    do {
+      this.pending = false;
+      const text = this.editor.value();
+      if (text === this.saved) break;
+      try {
+        await writeTextFile(this.path, text, this.saved);
+        this.saved = text;
+        this.error = null;
+        this.conflict = false;
+      } catch (error) {
+        // Someone else wrote the file: stop, and say so until it is resolved.
+        this.error = reason(error);
+        this.conflict = true;
+        break;
+      }
+    } while (this.pending && this.editor);
     this.saving = false;
-    this.text = this.editor.value();
-    this.dirty = this.text !== (this.saved ?? "");
+    this.sync();
     cx.notify();
   }
 
@@ -190,15 +282,29 @@ export default class Writer extends View {
         const command = await nextCommand();
         if (command === "save") await this.save(cx);
         else if (command === "preview") this.preview = !this.preview;
-        else if (command === "focus") this.editor?.focus();
+        else if (command === "focus") {
+          this.wanted = true; // `load` honours this once the editor exists.
+          this.editor?.focus();
+        }
         cx.notify();
       }
     });
   }
 
-  async close(cx) {
-    if (this.dirty) await this.save(cx);
+  // Last chance to keep what was typed. The write goes out directly rather
+  // than through `save`, which could be mid-flight and would only queue it.
+  async close() {
+    const text = this.editor?.value();
+    if (text !== undefined && text !== this.saved) {
+      try {
+        await writeTextFile(this.path, text, this.saved);
+      } catch {
+        // The file moved under us. Park the draft instead of dropping it.
+        try { await writeTextFile(`${this.path}.draft-${stamp()}`, text, null); } catch {}
+      }
+    }
     this.editor?.release();
+    this.editor = null;
   }
 
   state() {

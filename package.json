@@ -1,0 +1,8 @@
+{
+  "name": "herdr-writer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/vim.test.mjs && node test/writer.test.mjs"
+  }
+}

@@ -1,1 +1,12 @@
-{ "place": "none", "focusable": true }
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    { "title": "New note", "command": "tab.new",
+      "args": { "name": "Writer", "mod": "writer" },
+      "words": "write writer markdown note memo 書く メモ" }
+  ],
+  "link_handlers": [
+    { "kind": "file", "pattern": "(?i)\\.(md|markdown|mdx|txt|text)$" }
+  ]
+}

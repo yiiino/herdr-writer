@@ -45,26 +45,42 @@ text, left to right:
 ## How it behaves
 
 **It saves itself.** Every change restarts a 1200 ms countdown; the last one
-standing writes the file. Closing the pane saves first. Writes go through
-`writeTextFile(path, text, expected)` with the last known contents as
-`expected`, so a file changed underneath you fails loudly in the status bar
-instead of being overwritten.
+standing writes the file. Writes are serialised — a change arriving while one
+is in flight is remembered and written on the next turn of the loop, never
+dropped. Closing the pane writes directly rather than through that loop, since
+a queued save would never run.
+
+Writes go through `writeTextFile(path, text, expected)` with the last known
+contents as `expected`, so a file changed underneath you fails loudly in the
+status bar instead of being overwritten. If it is still in conflict when the
+pane closes, the text is parked beside it as `<path>.draft-<timestamp>` rather
+than lost.
 
 **Which file.** `props().file` when given. Otherwise `notes.md` in the focused
 pane's folder — or in `home()` when the active space is on another machine,
 since writes are local.
 
-**Vim mode.** The pane starts in insert, where the editor has the keyboard and
-behaves normally. Insert mode never sees raw keys, so `jj` is found in the
-text: two `j`s landing in one spot within 400 ms are removed and the pane
-enters normal mode, where the mod's own focus handle takes the keyboard.
+**Vim mode.** The pane starts in insert, where the editor behaves normally.
+`Esc` leaves it; `jj` is a convenience on top.
+
+Insert mode never sees raw keys, so `jj` is recognised from what each change
+*did*: two single `j`s inserted at the same spot within 400 ms. Matching the
+text alone is not enough — backspacing over `ajjXY` leaves `jj` behind the
+cursor and would eat the user's own text.
+
+The editor keeps the keyboard in both modes. Blurred it draws no caret, and a
+selection standing in for one is not painted either, so normal mode leaves it
+focused and reads keys as they bubble out of it. Anything the editor inserts
+in the meantime is taken back. The cursor is the selected character — a block,
+as Vim draws it.
 
 Normal mode, all stepping by whole characters:
 
 - `h` `j` `k` `l` — `j`/`k` keep the display column, counting full-width
   characters as two, so a line of 日本語 lines up with a line of ASCII.
-- `w` `b` `e` — a change of script is a boundary, so these step through
-  漢字かなカナ as they step through English words.
+- `w` `b` `e` — TinySegmenter splits Japanese into real words, so 乗り換える
+  is one. Latin lines use a cheaper script rule that agrees with Vim. Results
+  are cached per line (256 lines, then cleared), so typing does not re-analyse.
 - `W` `B` `E` — whitespace is the only boundary.
 - `0` `^` `$`, `gg` `G`, `{` `}` — `{`/`}` park on the blank line between
   paragraphs, as Vim does.
@@ -91,16 +107,24 @@ herdr-app do tab.new --name Writer --mod writer --props '{"file":"~/notes.md"}'
 herdr-app do pane.split --direction right --mod writer
 ```
 
-- `mod.json`: `{ "place": "none", "focusable": true }`.
+- `mod.json`: `place: "none"`, `focusable: true`, a `palette` entry (New note)
+  and `link_handlers` for `.md` / `.markdown` / `.mdx` / `.txt` / `.text`.
 - `main.js`: the view. From `gpui-kit`, `View` and `div`; from `gpui-base`,
   `v_flex`, `h_flex`, `Editor`, `EditorState`, `TextView`. From `herdr`:
   `props`, `theme`, `settings`, `spaces`, `panes`, `focused`, `home`,
   `readTextFile`, `writeTextFile`, `nextCommand`, `checking`.
+- `link.js`: `handleLink({link, source})`. Cmd-clicking a Markdown path in a
+  terminal splits a Writer in beside it; a remote file is passed on, since
+  writes are local.
+- `tinysegmenter.js`: TinySegmenter by Taku Kudo, Modified BSD, vendored with
+  its licence beside it. Changed only to add an ES export and replace the
+  deprecated `regexp.compile`.
+- `note.svg`: the menu icon, drawn in `currentColor`.
 - `vim.js`: normal mode as pure functions over the editor's text and
-  selection — `lines`, `after`/`before` (one character, surrogate pairs kept
-  whole), `width`/`columnOf`/`offsetAtColumn` (display columns), `kindOf`
-  (script classes), and `apply(key, editor, state)`, which is the only part
-  that touches the editor.
+  selection — `lines`/`breakEnd`/`newline` (CRLF aware), `after`/`before`
+  (whole grapheme clusters), `width`/`columnOf`/`offsetAtColumn` (display
+  columns), `kindOf` (script classes), `wordStarts` (the segmenter, cached),
+  and `apply(key, editor, state)`, the only part that touches the editor.
 - No `exec`, no network, no files outside the one being edited.
 
 ## Watch out
@@ -112,12 +136,20 @@ herdr-app do pane.split --direction right --mod writer
 - **Guard your own edits.** `replace()` fires `change`, so every edit the mod
   makes runs inside a `settling` flag. Without it, `jj` detection re-enters
   itself.
-- **Normal mode moves the keyboard.** The root element tracks a
-  `cx.focus_handle()` and the editor is blurred; going back to insert calls
-  `editor.focus()`. Forgetting either leaves the pane deaf.
+- **Do not blur the editor in normal mode.** The obvious design — move focus
+  to the mod's own handle so keys arrive cleanly — leaves the pane with no
+  visible cursor, and a one-character selection standing in for one is not
+  painted either while blurred. Keeping focus on the editor means living with
+  the characters it inserts and taking them back.
 - **Offsets are UTF-16 but characters are not.** `at + 1` cuts an emoji in
-  half and `at - start` is the wrong column on a full-width line. Both are
-  why `vim.js` has its own stepping and column helpers.
+  half and `at - start` is the wrong column on a full-width line. `Intl` does
+  not exist in this engine, so `vim.js` recognises clusters by hand: combining
+  marks, variation selectors, skin tones and ZWJ sequences.
+- **The segmenter counts characters, not UTF-16 units.** Its boundaries can
+  land inside a surrogate pair, so `wordStarts` drops those before returning.
+- **Guard every edit, not just some.** `settling` has to be released on a
+  throw or every later change is silently ignored; all edits go through
+  `quietly()`.
 - **The theme is read once per editor.** Syntax colors are baked into
   `EditorState` at creation, so switching themes recolors the chrome but not
   the text until the pane is reopened.
@@ -129,7 +161,9 @@ herdr-app do pane.split --direction right --mod writer
 
 ## Done when
 
-- `herdr-app check mods/writer` passes with no warnings.
+- `herdr-app check mods/writer` passes with no warnings, and `npm test` is
+  green. `check` does not run `apply()` or the save loop — only the tests do,
+  and they have caught real breakage that `check` waved through.
 - Opening it with `--props '{"file":"…"}'` shows that file; opening it with no
   props shows `notes.md` in the focused pane's folder, marked `New file` when
   it does not exist yet.
@@ -141,4 +175,7 @@ herdr-app do pane.split --direction right --mod writer
 - In normal mode `dd` removes a line, `}` jumps to the blank line below,
   and `w` stops at 漢字 / かな / カナ boundaries.
 - `cmd-s` and the other app shortcuts still work in normal mode.
-- Closing the pane with unsaved text leaves the file complete.
+- Closing the pane with unsaved text leaves the file complete, even mid-write.
+- Backspacing over text that leaves `jj` behind the cursor changes nothing.
+- `x` on an emoji or a 濁点 cluster removes the whole character.
+- A CRLF file still has CRLF after `dd` and `o`.

@@ -1,4 +1,4 @@
-import { apply, lines, lineAt } from "../mods/writer/vim.js";
+import { apply, lines, lineAt, after, before, wordStarts } from "../mods/writer/vim.js";
 
 // A stand-in for EditorState with the four methods vim.js uses.
 function fake(text, at) {
@@ -61,7 +61,7 @@ check("x at eol is inert", run(DOC, 11, ["x"]).text, DOC);
 
 // Japanese text: offsets are UTF-16 units, and w/b should treat kana as word chars.
 const JP = "これは テスト です\n次の行";
-check("jp w",  run(JP, 0, ["w"]).at, 4);
+check("jp w",  run(JP, 0, ["w"]).at, 2);  // これ | は | テスト | です
 check("jp $",  run(JP, 0, ["$"]).at, 10);
 check("jp j",  run(JP, 1, ["j"]).at, 12);
 check("jp dd", run(JP, 0, ["d", "d"]).text, "次の行");
@@ -100,6 +100,52 @@ check("column survives a short line",    run("あいうえお\nab\nかきくけ�
 check("jp w across scripts", run("漢字かなカナ", 0, ["w"]).at, 2);
 check("jp e on a run",       run("漢字かな", 0, ["e"]).at, 1);
 check("jp b back a run",     run("漢字かな", 3, ["b"]).at, 2);
+
+// Okurigana stays in one word, which is the whole point of the segmenter.
+const OKURI = "東京駅で山手線に乗り換える";
+check("w onto okurigana", run(OKURI, 7, ["w"]).at, 8);
+check("w onto 乗り換える", run(OKURI, 9, ["w"]).at, 13);
+check("e spans 乗り換える", run(OKURI, 9, ["e"]).at, 12);
+check("b leaves 乗り換える whole", run(OKURI, 12, ["b"]).at, 8);
+
+// --- whole characters, whatever they are made of ---------------------------
+
+
+const valid = (text, at) => {
+  const code = text.charCodeAt(at);
+  return !(code >= 0xdc00 && code <= 0xdfff); // not the tail of a pair
+};
+
+for (const line of ["日本語🎈です", "漢字𠮷です"]) {
+  check(`word starts are real boundaries in ${line}`,
+        wordStarts(line).every((s) => valid(line, s)), true);
+}
+
+const EMO = "日本語🎈です";
+check("w never lands mid-emoji", run(EMO, 0, ["w", "w", "w"]).at >= 0 && valid(EMO, run(EMO, 0, ["w", "w"]).at), true);
+check("x takes the whole emoji", run(EMO, 3, ["x"]).text, "日本語です");
+check("e stops on a whole character", valid(EMO, run(EMO, 0, ["e"]).at), true);
+
+// Combining marks ride along with the character they modify.
+const DAKUTEN = "か\u3099き";             // か + combining voiced mark
+check("x removes mark and base together", run(DAKUTEN, 0, ["x"]).text, "き");
+check("l steps over the cluster", run(DAKUTEN, 0, ["l"]).at, 2);
+check("h steps back over it", run(DAKUTEN, 2, ["h"]).at, 0);
+check("after() clears the mark", after(DAKUTEN, 0), 2);
+check("before() returns to the base", before(DAKUTEN, 2), 0);
+
+const FAMILY = "a👨\u200d👩\u200d👧b";    // ZWJ sequence
+check("l clears a ZWJ sequence", run(FAMILY, 1, ["l"]).at, FAMILY.length - 1);
+check("x deletes the whole family", run(FAMILY, 1, ["x"]).text, "ab");
+
+// CRLF files keep their line endings.
+const CRLF = "one\r\ntwo\r\nthree";
+check("lines() excludes the CR", lines(CRLF)[0][1], 3);
+check("dd takes the whole CRLF break", run(CRLF, 0, ["d", "d"]).text, "two\r\nthree");
+check("dd on the last line too", run(CRLF, 10, ["d", "d"]).text, "one\r\ntwo");
+check("$ stops before the CR", run(CRLF, 0, ["$"]).at, 3);
+check("o keeps CRLF", run(CRLF, 0, ["o"]).text, "one\r\n\r\ntwo\r\nthree");
+check("o keeps LF in an LF file", run("one\ntwo", 0, ["o"]).text, "one\n\ntwo");
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
